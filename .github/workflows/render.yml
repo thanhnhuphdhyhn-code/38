@@ -1,0 +1,132 @@
+# Renders the TNT-trap Minecraft short (engines/minecraft, composition TntShort) in parallel chunks.
+# Mojang textures and sounds are NOT in the repo: each job downloads the official 26.1.2 client jar and extracts the textures;
+# the merge job downloads the sound effects it uses from Mojang's asset servers (synthesised stand-ins if that fails).
+# Output: 1080x1920, 30fps, captions drawn in the game font, voice + sound effects mixed in, about 29 MB (2-pass, resolution kept).
+# Repo root holds only project.zip (+ this file under .github/workflows); EVERY job unzips project.zip first, from the repo root.
+name: Render TNT short
+on:
+  workflow_dispatch:
+    inputs:
+      chunk_frames: { description: "frames per parallel job (1650 total @30fps; 83 = 20 jobs, the maximum)", default: "83" }
+      light_backdrop: { description: "light backdrop (radius 36): faster on CI but the far land is cut off; leave unticked unless frames time out", type: boolean, default: false }
+env:
+  MC_VERSION: "26.1.2"
+  ME: claude-shorts-skills-main/engines/minecraft   # where project.zip unpacks (relative to the repo root)
+  OUT_TOTAL: "1650"   # 30fps output frames = 55.00 s
+  AUDIO: out/mix.wav  # built by the merge job: voice + sound effects
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs: { matrix: "${{ steps.m.outputs.matrix }}" }
+    steps:
+      - id: m
+        run: |
+          python3 - >>"$GITHUB_OUTPUT" <<PY
+          import json, math
+          t = int("${{ env.OUT_TOTAL }}")
+          c = max(int("${{ inputs.chunk_frames }}" or 83), math.ceil(t / 20))   # never more than 20 jobs
+          print("matrix=" + json.dumps({"include": [{"idx": i, "start": s, "end": min(s + c, t)} for i, s in enumerate(range(0, t, c))]}))
+          PY
+  render:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy: { fail-fast: false, max-parallel: 20, matrix: "${{ fromJson(needs.plan.outputs.matrix) }}" }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip project.zip
+        working-directory: ${{ github.workspace }}
+        run: unzip -q project.zip
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core python3-pil
+      - run: npm ci || npm install
+        working-directory: ${{ env.ME }}
+      - name: Official Mojang client jar -> textures
+        working-directory: ${{ env.ME }}
+        run: |
+          M=$(curl -fsSL https://piston-meta.mojang.com/mc/game/version_manifest_v2.json | python3 -c "import sys,json;print([v['url'] for v in json.load(sys.stdin)['versions'] if v['id']=='$MC_VERSION'][0])")
+          J=$(curl -fsSL "$M" | python3 -c "import sys,json;print(json.load(sys.stdin)['downloads']['client']['url'])")
+          curl -fsSL "$J" -o "$RUNNER_TEMP/client.jar"
+          python3 -I tools/mc_extract.py --jar "$RUNNER_TEMP/client.jar"
+      - name: Stage the seven sets, skin, plan and direction
+        working-directory: ${{ env.ME }}
+        run: python3 scripts/tnt/build.py --jar "$RUNNER_TEMP/client.jar"
+      - name: Backdrop check (and optional light backdrop)
+        working-directory: ${{ env.ME }}
+        env: { LIGHT: "${{ inputs.light_backdrop }}" }
+        run: |
+          python3 - <<'PY'
+          import glob, json, os
+          light = os.environ.get("LIGHT") == "true"
+          ws = sorted(glob.glob("public/mc-preview/tnt/*/world.json"))
+          if not ws:
+              raise SystemExit("no sets found under public/mc-preview/tnt/")
+          for w in ws:
+              d = os.path.dirname(w)
+              preset = json.load(open(w)).get("sky", {}).get("preset")
+              has = os.path.exists(d + "/backdrop.json")
+              if light and not has and preset in ("day", "sunset", "night"):
+                  json.dump({"radius": 36, "hills": 3, "mountains": 0, "trees": 0.2}, open(d + "/backdrop.json", "w"))
+                  print("light backdrop ->", d, "(sky:", preset + ")")
+              else:
+                  print("backdrop.json:", "yes" if has else "no (default)", "-", d, "(sky:", preset, ")")
+          PY
+      - run: npx remotion browser ensure
+        working-directory: ${{ env.ME }}
+      - name: Render frames ${{ matrix.start }}-${{ matrix.end }} (2 tabs)
+        working-directory: ${{ env.ME }}
+        env: { CONCURRENCY: "2" }
+        run: |
+          node scripts/tnt/render.mjs ${{ matrix.start }} ${{ matrix.end }}
+          test "$(ls out/frames | wc -l)" -eq $(( ${{ matrix.end }} - ${{ matrix.start }} ))
+      - name: Encode chunk
+        working-directory: ${{ env.ME }}
+        run: |
+          ffmpeg -y -v error -framerate 30 -start_number ${{ matrix.start }} -i out/frames/f%05d.png \
+            -frames:v $(( ${{ matrix.end }} - ${{ matrix.start }} )) -c:v libx264 -preset veryfast -crf 12 -pix_fmt yuv420p chunk.mp4
+      - uses: actions/upload-artifact@v4
+        with: { name: "chunk-${{ matrix.idx }}", path: claude-shorts-skills-main/engines/minecraft/chunk.mp4, retention-days: 3 }
+  merge:
+    needs: render
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip project.zip
+        working-directory: ${{ github.workspace }}
+        run: unzip -q project.zip
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg python3-numpy
+      - uses: actions/download-artifact@v4
+        with: { path: claude-shorts-skills-main/engines/minecraft/chunks, pattern: "chunk-*" }
+      - name: Sound effects + voice mix
+        working-directory: ${{ env.ME }}
+        run: |
+          mkdir -p out
+          python3 scripts/tnt/mix_audio.py projects/tnt/voice.mp3 "$AUDIO"
+      - name: Concat, check frames, audio, size cap
+        working-directory: ${{ env.ME }}
+        run: |
+          set -e
+          for d in $(ls chunks | sort -t- -k2 -n); do echo "file '$PWD/chunks/$d/chunk.mp4'"; done > list.txt
+          ffmpeg -y -v error -f concat -safe 0 -i list.txt -c copy raw.mp4
+          N=$(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 raw.mp4)
+          echo "raw frames: $N (expected $OUT_TOTAL)"; test "$N" -eq "$OUT_TOTAL"
+          V="fade=t=out:st=54.6:d=0.4:color=black"
+          DUR=$(python3 -c "print($OUT_TOTAL/30)")
+          # aim just under 30 MB; if a pass lands above, lower the bitrate a little and encode again
+          for TARGET in 29.3e6 28.2e6 27.0e6; do
+            BR=$(python3 -c "print(int($TARGET*8/$DUR/1000-160))")
+            ffmpeg -y -v error -i raw.mp4 -vf "$V" -c:v libx264 -preset slow -b:v ${BR}k -pass 1 -an -pix_fmt yuv420p -r 30 -f null /dev/null
+            ffmpeg -y -v error -i raw.mp4 -i "$AUDIO" -vf "$V" -map 0:v -map 1:a -c:v libx264 -preset slow -b:v ${BR}k -pass 2 -pix_fmt yuv420p -r 30 -c:a aac -b:a 160k -shortest -movflags +faststart tnt-short.mp4
+            if [ $(stat -c%s tnt-short.mp4) -le 30000000 ]; then break; fi
+          done
+          ls -l tnt-short.mp4
+          ffprobe -v error -show_entries stream=codec_type,width,height,r_frame_rate,duration -of csv tnt-short.mp4
+          F=$(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 tnt-short.mp4)
+          echo "final frames: $F (expected $OUT_TOTAL)"
+          D=$(( F > OUT_TOTAL ? F - OUT_TOTAL : OUT_TOTAL - F ))
+          if [ "$D" -gt 2 ]; then echo "::error::final frame count off by $D"; exit 1; fi
+          if [ "$D" -gt 0 ]; then echo "::warning::final frame count off by $D (tolerated)"; fi
+          test $(stat -c%s tnt-short.mp4) -le 30000000
+      - uses: actions/upload-artifact@v4
+        with: { name: tnt-short, path: claude-shorts-skills-main/engines/minecraft/tnt-short.mp4, if-no-files-found: error }
